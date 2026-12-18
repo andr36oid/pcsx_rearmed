@@ -596,7 +596,7 @@ static inline force_inline void gteRTPS(psxCP2Regs *regs, int shift, int lm)
 	gteFLAG = getFinalFlag(flags);
 }
 
-static inline force_inline void gteRTPT(psxCP2Regs *regs, int shift, int lm)
+static inline force_inline void gteRTPT_inner(psxCP2Regs *regs, int shift, int lm, int bounded)
 {
 	s32 sz3, quotient;
 	s32 mac1, mac2;
@@ -614,9 +614,16 @@ static inline force_inline void gteRTPT(psxCP2Regs *regs, int shift, int lm)
 		vx = VX(v);
 		vy = VY(v);
 		vz = VZ(v);
-		mac1 = mac123add4(1, &flags, gteTRX, gteR11 * vx, gteR12 * vy, gteR13 * vz, shift);
-		mac2 = mac123add4(2, &flags, gteTRY, gteR21 * vx, gteR22 * vy, gteR23 * vz, shift);
-		mac3 = mac123add4(3, &flags, gteTRZ, gteR31 * vx, gteR32 * vy, gteR33 * vz, shift);
+		if (bounded) {
+			mac1 = gteTRX + (((s64)gteR11 * vx + (s64)gteR12 * vy + (s64)gteR13 * vz) >> 12);
+			mac2 = gteTRY + (((s64)gteR21 * vx + (s64)gteR22 * vy + (s64)gteR23 * vz) >> 12);
+			mac3 = gteTRZ + (((s64)gteR31 * vx + (s64)gteR32 * vy + (s64)gteR33 * vz) >> 12);
+		}
+		else {
+			mac1 = mac123add4(1, &flags, gteTRX, gteR11 * vx, gteR12 * vy, gteR13 * vz, shift);
+			mac2 = mac123add4(2, &flags, gteTRY, gteR21 * vx, gteR22 * vy, gteR23 * vz, shift);
+			mac3 = mac123add4(3, &flags, gteTRZ, gteR31 * vx, gteR32 * vy, gteR33 * vz, shift);
+		}
 		ir1 = limB1(&flags, mac1, lm);
 		ir2 = limB2(&flags, mac2, lm);
 		sz3 = mac3 >> (12-shift);
@@ -637,6 +644,24 @@ static inline force_inline void gteRTPT(psxCP2Regs *regs, int shift, int lm)
 	gteMAC0 = mac0 = mac0flags(&flags, gteDQB + (s64)gteDQA * quotient);
 	gteIR0 = limH(&flags, mac0 >> 12);
 	gteFLAG = getFinalFlag(flags);
+}
+
+static inline force_inline void gteRTPT(psxCP2Regs *regs, int shift, int lm)
+{
+#if defined(__aarch64__) && !defined(FLAGLESS)
+	// For translations in [-2^30, 2^30), every partial sum has magnitude
+	// at most 2^42 + 3*2^30. None can overflow the signed 44-bit MAC.
+	if (shift == 12 && !lm) {
+		u32 range = ((u32)gteTRX + 0x40000000u) |
+		            ((u32)gteTRY + 0x40000000u) |
+		            ((u32)gteTRZ + 0x40000000u);
+		if (likely(range < 0x80000000u)) {
+			gteRTPT_inner(regs, 12, 0, 1);
+			return;
+		}
+	}
+#endif
+	gteRTPT_inner(regs, shift, lm, 0);
 }
 
 static inline force_inline void NM(gteMVMVAn)(psxCP2Regs *regs,
