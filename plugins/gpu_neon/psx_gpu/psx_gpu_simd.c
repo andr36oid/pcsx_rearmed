@@ -2465,6 +2465,15 @@ void texture_blocks_untextured(psx_gpu_struct *psx_gpu)
 {
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+// Keep the gathers independent instead of inserting bytes into one NEON register.
+static inline u32 gather_four_indices(const u8 *page, const u16 *uv)
+{
+  return (u32)page[uv[0]]       | ((u32)page[uv[1]] << 8) |
+        ((u32)page[uv[2]] << 16) | ((u32)page[uv[3]] << 24);
+}
+#endif
+
 void texture_blocks_4bpp(psx_gpu_struct *psx_gpu)
 {
 #if 0
@@ -2489,6 +2498,13 @@ void texture_blocks_4bpp(psx_gpu_struct *psx_gpu)
 
   while(num_blocks)
   {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+    u64 lo = gather_four_indices(texture_ptr_8bpp, block->uv.e);
+    u64 hi = gather_four_indices(texture_ptr_8bpp, block->uv.e + 4);
+    // Clang otherwise folds both gathers back to serial LD1 lane inserts.
+    __asm__("" : "+r"(lo), "+r"(hi));
+    vec_8x8u texels = { .u8 = vcreate_u8(lo | (hi << 32)) };
+#else
     vec_8x8u texels =
     {
       .u8 =
@@ -2503,6 +2519,7 @@ void texture_blocks_4bpp(psx_gpu_struct *psx_gpu)
         texture_ptr_8bpp[block->uv.e[7]]
       }
     };
+#endif
 
     gvtbl2_u8(texels_low, clut_low, texels);
     gvtbl2_u8(texels_high, clut_high, texels);
@@ -2730,6 +2747,52 @@ void texture_blocks_16bpp(psx_gpu_struct *psx_gpu)
     block++;                                                                   \
   }                                                                            \
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// After the wrapping multiply-add, the high five bits of sat_u16(sum << 4)
+// are exactly sat_u8(sum >> 4) >> 3, including negative and clipped lanes.
+static inline uint16x8_t modulate_channel(uint16x8_t dither, uint8x8_t component,
+ uint8x8_t color)
+{
+  uint16x8_t sum = vmlal_u8(dither, component, color);
+  return vqshluq_n_s16(vreinterpretq_s16_u16(sum), 4);
+}
+
+static inline void shade_modulated_dithered_direct(psx_gpu_struct *psx_gpu,
+ int shaded)
+{
+  const uint16x8_t test = vld1q_u16(psx_gpu->test_mask.e);
+  const uint16x8_t msb = vdupq_n_u16(psx_gpu->mask_msb);
+  const uint8x8_t mask = vdup_n_u8(31);
+  const u32 color = psx_gpu->triangle_color;
+  block_struct *block = psx_gpu->blocks;
+  u32 remaining = psx_gpu->num_blocks;
+
+  for (; remaining; remaining--, block++)
+  {
+    uint16x8_t texels = vld1q_u16(block->texels.e);
+    uint16x8_t dither = vld1q_u16(block->dither_offsets.e);
+    uint8x8_t cr = shaded ? vld1_u8(block->r.e) : vdup_n_u8(color);
+    uint8x8_t cg = shaded ? vld1_u8(block->g.e) : vdup_n_u8(color >> 8);
+    uint8x8_t cb = shaded ? vld1_u8(block->b.e) : vdup_n_u8(color >> 16);
+    uint8x8_t tr = vand_u8(vmovn_u16(texels), mask);
+    uint8x8_t tg = vand_u8(vshrn_n_u16(texels, 5), mask);
+    uint8x8_t tb = vshr_n_u8(vshrn_n_u16(texels, 7), 3);
+    uint16x8_t b = modulate_channel(dither, tb, cb);
+    uint16x8_t g = modulate_channel(dither, tg, cg);
+    uint16x8_t r = modulate_channel(dither, tr, cr);
+    uint16x8_t keep = vtstq_u16(test, vdupq_n_u16(block->draw_mask_bits));
+    uint16x8_t dst = vld1q_u16(block->fb_ptr);
+    keep = vorrq_u16(keep, vceqzq_u16(texels));
+
+    // Insert each channel and retain bit 15 of the original texel.
+    uint16x8_t bg = vsriq_n_u16(b, g, 5);
+    uint16x8_t bgr = vsriq_n_u16(bg, r, 10);
+    uint16x8_t pixels = vorrq_u16(msb, vsriq_n_u16(texels, bgr, 1));
+    vst1q_u16(block->fb_ptr, vbslq_u16(keep, dst, pixels));
+  }
+}
+#endif
+
 void shade_blocks_shaded_textured_modulated_dithered_direct(psx_gpu_struct
  *psx_gpu)
 {
@@ -2737,7 +2800,11 @@ void shade_blocks_shaded_textured_modulated_dithered_direct(psx_gpu_struct
   shade_blocks_shaded_textured_modulated_dithered_direct_(psx_gpu);
   return;
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  shade_modulated_dithered_direct(psx_gpu, 1);
+#else
   shade_blocks_textured_modulated_do(shaded, dithered, direct);
+#endif
 }
 
 void shade_blocks_shaded_textured_modulated_undithered_direct(psx_gpu_struct
@@ -2757,7 +2824,11 @@ void shade_blocks_unshaded_textured_modulated_dithered_direct(psx_gpu_struct
   shade_blocks_unshaded_textured_modulated_dithered_direct_(psx_gpu);
   return;
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  shade_modulated_dithered_direct(psx_gpu, 0);
+#else
   shade_blocks_textured_modulated_do(unshaded, dithered, direct);
+#endif
 }
 
 void shade_blocks_unshaded_textured_modulated_undithered_direct(psx_gpu_struct
