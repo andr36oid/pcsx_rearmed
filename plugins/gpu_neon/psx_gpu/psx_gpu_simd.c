@@ -14,6 +14,7 @@
  */
 
 #include <string.h>
+#include <stdint.h>
 #include "psx_gpu.h"
 #include "psx_gpu_simd.h"
 //#define ASM_PROTOTYPES
@@ -2748,6 +2749,19 @@ void texture_blocks_16bpp(psx_gpu_struct *psx_gpu)
   }                                                                            \
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
+// Only hint a live, full 8-pixel vector inside the 1024x512 VRAM.
+// Neighboring blocks can overlap. Keep their real loads and stores in order.
+static inline void prefetch_destination(const psx_gpu_struct *gpu,
+ const block_struct *block, u32 remaining)
+{
+  if (remaining > 2)
+  {
+    const u16 *dst = block[2].fb_ptr;
+    if ((uintptr_t)dst - (uintptr_t)gpu->vram_ptr <= (1024*512 - 8) * sizeof(u16))
+      __builtin_prefetch(dst, 1, 3);
+  }
+}
+
 // After the wrapping multiply-add, the high five bits of sat_u16(sum << 4)
 // are exactly sat_u8(sum >> 4) >> 3, including negative and clipped lanes.
 static inline uint16x8_t modulate_channel(uint16x8_t dither, uint8x8_t component,
@@ -2769,6 +2783,7 @@ static inline void shade_modulated_dithered_direct(psx_gpu_struct *psx_gpu,
 
   for (; remaining; remaining--, block++)
   {
+    prefetch_destination(psx_gpu, block, remaining);
     uint16x8_t texels = vld1q_u16(block->texels.e);
     uint16x8_t dither = vld1q_u16(block->dither_offsets.e);
     uint8x8_t cr = shaded ? vld1_u8(block->r.e) : vdup_n_u8(color);
@@ -2881,6 +2896,13 @@ void shade_blocks_unshaded_textured_modulated_undithered_indirect(psx_gpu_struct
   shade_blocks_textured_modulated_do(unshaded, undithered, indirect);
 }
 
+#define hint_unmodulated_indirect()
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#define hint_unmodulated_direct() prefetch_destination(psx_gpu, block, num_blocks)
+#else
+#define hint_unmodulated_direct()
+#endif
+
 #define shade_blocks_textured_unmodulated_do(target)                           \
   block_struct *block = psx_gpu->blocks;                                       \
   u32 num_blocks = psx_gpu->num_blocks;                                        \
@@ -2897,6 +2919,7 @@ void shade_blocks_unshaded_textured_modulated_undithered_indirect(psx_gpu_struct
   {                                                                            \
     vec_8x16u zero_mask;                                                       \
                                                                                \
+    hint_unmodulated_##target();                                               \
     draw_mask_bits = block->draw_mask_bits;                                    \
     gvdupq_n_u16(draw_mask, draw_mask_bits);                                   \
     gvtstq_u16(draw_mask, draw_mask, test_mask);                               \
